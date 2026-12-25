@@ -624,23 +624,36 @@ def _locate_antigravity_stop_red() -> tuple[int, int] | None:
 
 
 def start_voice_call(target: str) -> tuple[bool, str]:
-    """Immediately bring Antigravity or Claude to front and click its native Voice Call button."""
+    """Start native Voice Call in Antigravity or Claude WITHOUT leaving the user's current screen.
+    1) First tries completely silent background UIA Invoke (zero window flash).
+    2) Falls back to brief template click and immediately restores the user's previous foreground window.
+    """
+    prev_hwnd = u32.GetForegroundWindow()
+
+    def _restore_prev():
+        if prev_hwnd and prev_hwnd != hwnd:
+            time.sleep(0.08)
+            _bring_to_front(prev_hwnd)
+
     if target == "antigravity":
         hwnd = _find_window(lambda t: "Antigravity" in t or t.endswith("Antigravity"))
         if not hwnd:
             return False, "Окно Antigravity не открыто"
+        # 1) Pure background UIA invoke — never switches screen
+        if _click_call_uia(hwnd, stop=False):
+            return True, "Звонок Antigravity (в фоне)"
+        # 2) Quick template click + immediate return to user's window
         _bring_to_front(hwnd)
-        time.sleep(0.25)
-        tpl = APP_DIR / "antigravity_call_btn.png"
-        pt = _locate_template_bottom(tpl, threshold=0.84)
+        time.sleep(0.18)
+        pt = _locate_template_bottom(APP_DIR / "antigravity_call_btn.png", threshold=0.84)
         if pt:
             _click_point_preserve_cursor(*pt)
+            _restore_prev()
             return True, "Звонок Antigravity начат"
-        if _click_call_uia(hwnd, stop=False):
-            return True, "Звонок Antigravity начат"
+        _restore_prev()
         return False, "Кнопка звонка Antigravity не найдена"
 
-    # Claude Desktop native voice call (same fast template flow as hey-claude)
+    # Claude Desktop native voice call (background-first, restores user's window immediately)
     hwnd = _find_window(lambda t: t == "Claude" or t.endswith("— Claude") or t.endswith("- Claude"))
     if not hwnd:
         try:
@@ -655,46 +668,61 @@ def start_voice_call(target: str) -> tuple[bool, str]:
     if not hwnd:
         return False, "Окно Claude не найдено"
 
+    # 1) Try silent background UIA invoke first (no window switch at all)
+    if _click_call_uia(hwnd, stop=False):
+        return True, "Звонок Claude (в фоне)"
+
+    # 2) Template locate + click + immediately restore previous screen
     _bring_to_front(hwnd)
-    time.sleep(0.35)
+    time.sleep(0.22)
     tpl = APP_DIR / "claude_call_btn.png"
-    for _ in range(12):
+    for _ in range(10):
         pt = _locate_template_bottom(tpl, threshold=0.86)
         if pt:
             _click_point_preserve_cursor(*pt)
+            _restore_prev()
             return True, "Звонок Claude начат"
-        time.sleep(0.15)
-    if _click_call_uia(hwnd, stop=False):
-        return True, "Звонок Claude начат"
+        time.sleep(0.12)
+    _restore_prev()
     return False, "Кнопка звонка Claude не найдена"
 
 
 def stop_voice_call(target: str) -> tuple[bool, str]:
-    """End an active native voice call in Antigravity or Claude."""
+    """End an active native voice call in Antigravity or Claude without stealing the user's screen."""
+    prev_hwnd = u32.GetForegroundWindow()
+
+    def _restore_prev(hwnd):
+        if prev_hwnd and prev_hwnd != hwnd:
+            time.sleep(0.08)
+            _bring_to_front(prev_hwnd)
+
     if target == "antigravity":
         hwnd = _find_window(lambda t: "Antigravity" in t or t.endswith("Antigravity"))
         if not hwnd:
             return False, "Окно Antigravity не найдено"
-        _bring_to_front(hwnd)
-        time.sleep(0.2)
         if _click_call_uia(hwnd, stop=True):
             return True, "Звонок Antigravity завершён"
-        # Try clicking the red stop button or toggling the white Live Voice button
+        _bring_to_front(hwnd)
+        time.sleep(0.15)
         pt = _locate_antigravity_stop_red() or _locate_template_bottom(APP_DIR / "antigravity_call_btn.png", threshold=0.84)
         if pt:
             _click_point_preserve_cursor(*pt)
+            _restore_prev(hwnd)
             return True, "Звонок Antigravity завершён"
+        _restore_prev(hwnd)
         return False, "Не найдена кнопка завершения звонка"
 
     hwnd = _find_window(lambda t: t == "Claude" or t.endswith("— Claude") or t.endswith("- Claude"))
     if not hwnd:
         return False, "Окно Claude не найдено"
-    _bring_to_front(hwnd)
-    time.sleep(0.2)
     if _click_call_uia(hwnd, stop=True):
         return True, "Звонок Claude завершён"
+    _bring_to_front(hwnd)
+    time.sleep(0.15)
     pt = _locate_template_bottom(APP_DIR / "claude_call_btn.png", threshold=0.84)
     if pt:
         _click_point_preserve_cursor(*pt)
+        _restore_prev(hwnd)
         return True, "Звонок Claude завершён"
+    _restore_prev(hwnd)
     return False, "Не найдена кнопка завершения звонка"

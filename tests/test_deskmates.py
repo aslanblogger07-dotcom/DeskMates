@@ -60,6 +60,25 @@ class TestRouterParsing(unittest.TestCase):
         self.assertEqual(router.parse_mascot_action("прыгни"), "jump")
         self.assertIsNone(router.parse_mascot_action("напиши скрипт на python для анализа логов сервера"))
 
+    def test_wake_word_and_speaker_id(self):
+        import numpy as np
+        import voice
+        import speaker_id
+
+        self.assertEqual(voice.parse_wake_word("Гравити, открой хром"), ("antigravity", "открой хром"))
+        self.assertEqual(voice.parse_wake_word("Эй Клод позвони"), ("claude", "позвони"))
+        self.assertEqual(voice.parse_wake_word("просто текст"), (None, ""))
+
+        # Synthetic voiced signal should extract a stable embedding matching itself
+        t = np.linspace(0, 1.5, 24000, dtype=np.float32)
+        sig = (0.5 * np.sin(2 * np.pi * 150 * t) + 0.25 * np.sin(2 * np.pi * 300 * t) + 0.1 * np.sin(2 * np.pi * 600 * t)).astype(np.float32)
+        emb = speaker_id.extract_voice_embedding(sig)
+        self.assertIsNotNone(emb)
+        prof = {"centroid": emb["vec"], "samples": [emb["vec"]], "f0_median": emb["f0_median"], "threshold": 0.78}
+        ok, score = speaker_id.verify_owner(sig, profile=prof)
+        self.assertTrue(ok)
+        self.assertGreaterEqual(score, 0.95)
+
 
 class TestMCPServer(unittest.TestCase):
     def test_mcp_initialize_and_tools_list(self):

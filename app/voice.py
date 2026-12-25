@@ -29,6 +29,33 @@ _STOP_CMD_RE = re.compile(
     re.I,
 )
 
+# Clear, high-precision wake-word patterns:
+#   Antigravity -> "Гравити" (also catches "грави", "gravity", "антигравити")
+#   Claude      -> "Клод"    (also catches "клауд", "claude", "clawd", "клодик")
+_WAKE_ANTIGRAVITY_RE = re.compile(
+    r"\b(гравити|грави|гравитац\w*|антигравити|gravity|gravi|antigravity)\b",
+    re.I,
+)
+_WAKE_CLAUDE_RE = re.compile(
+    r"\b(клод|клодик|клода|клоду|клауд|клауда|claude|clawd|clod|cloud)\b",
+    re.I,
+)
+
+
+def parse_wake_word(text: str) -> tuple[str | None, str]:
+    """Detect wake word ('Гравити' -> antigravity, 'Клод' -> claude) and return (target, remainder)."""
+    if not text:
+        return None, ""
+    m_ag = _WAKE_ANTIGRAVITY_RE.search(text)
+    m_cl = _WAKE_CLAUDE_RE.search(text)
+    if not m_ag and not m_cl:
+        return None, ""
+    if m_ag and (not m_cl or m_ag.start() <= m_cl.start()):
+        rem = text[m_ag.end():].strip(" ,.!?—:-")
+        return "antigravity", rem
+    rem = text[m_cl.end():].strip(" ,.!?—:-")
+    return "claude", rem
+
 
 def is_stop_command(text: str) -> bool:
     """True when the user clearly says 'Стоп' / 'Stop' (short standalone command)."""
@@ -133,12 +160,72 @@ class VoiceEngine:
             audio,
             language=lang,
             beam_size=1,
-            initial_prompt="Стоп, разрешаю, запрещаю.",
+            initial_prompt="Гравити, Клод, стоп, разрешаю, запрещаю.",
             condition_on_previous_text=False,
             temperature=0.0,
             without_timestamps=True,
         )
         return " ".join(s.text.strip() for s in segs if s.text.strip()).strip()
+
+    def run_wake_word_loop(self, stop_event: threading.Event, is_enabled, is_busy, on_wake):
+        """Low-overhead passive wake-word listener for 'Гравити' and 'Клод'.
+        Automatically yields the microphone whenever a call or dictation is active.
+        """
+        import time as _time
+        while not stop_event.is_set():
+            if not is_enabled() or is_busy():
+                stop_event.wait(0.35)
+                continue
+            noise_floor = 0.006
+            buf = []
+            prev = np.zeros(BLOCK, np.float32)
+            quiet = 0
+            try:
+                with sd.InputStream(
+                    samplerate=RATE,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=BLOCK,
+                    latency=1.5,
+                ) as stream:
+                    while not stop_event.is_set() and is_enabled() and not is_busy():
+                        chunk, _ = stream.read(BLOCK)
+                        mono = chunk[:, 0].copy()
+                        rms = float(np.sqrt(np.mean(mono * mono)))
+                        loud = rms > max(noise_floor * 3.0, 0.012)
+                        if not loud and not buf:
+                            noise_floor = 0.95 * noise_floor + 0.05 * rms
+                            prev = mono
+                            continue
+                        if not buf:
+                            buf = [prev]
+                        buf.append(mono)
+                        quiet = 0 if loud else quiet + 1
+                        done = quiet >= 4 or len(buf) >= 35
+                        if not done and len(buf) % 8 != 0:
+                            continue
+                        try:
+                            phrase_np = np.concatenate(buf)
+                            txt = self._quick_transcribe(phrase_np)
+                        except Exception:
+                            phrase_np = mono
+                            txt = ""
+                        target, remainder = parse_wake_word(txt)
+                        if done or target:
+                            buf, quiet = [], 0
+                        if target:
+                            # Verify owner voiceprint if calibrated (ignores strangers & videos)
+                            try:
+                                import speaker_id
+                                is_owner, score = speaker_id.verify_owner(phrase_np)
+                            except Exception:
+                                is_owner, score = True, 1.0
+                            if is_owner:
+                                on_wake(target, remainder)
+                                _time.sleep(0.6)
+                                break
+            except Exception:
+                stop_event.wait(2.5)
 
     def monitor_call_until_stop(self, on_permission=None, on_silence_tick=None) -> str:
         """Passively watch microphone during an active AI voice call.

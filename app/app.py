@@ -22,6 +22,7 @@ from PIL import Image, ImageTk
 
 from sprites import SIZE, render_mascot, render_snowball
 from voice import VoiceEngine
+import speaker_id
 from router import (
     save_antigravity_env_if_present,
     send_to_antigravity,
@@ -58,6 +59,7 @@ def load_config() -> dict:
         "theme": "newyear",       # 'normal' or 'newyear'
         "walking": True,
         "snowballs": True,
+        "wake_word": True,        # Hands-free wake by name: 'Гравити' / 'Клод'
         "voice_mode": "call",     # 'call' (instant live voice call) or 'dictate' (Whisper)
         "claude_mode": "cli",     # 'cli' (dedicated folder session) or 'desktop'
         "claude_new_chat": False,
@@ -457,7 +459,40 @@ class DeskMatesApp:
         self.hotkeys.start()
 
         threading.Thread(target=self._poll_states_loop, daemon=True).start()
+        threading.Thread(
+            target=self.voice.run_wake_word_loop,
+            args=(
+                self._stop_poller,
+                lambda: bool(self.cfg.get("wake_word", True)),
+                lambda: self.active_target is not None or self.voice.is_recording,
+                lambda tgt, rem: self.root.after(0, lambda: self._on_wake_word(tgt, rem)),
+            ),
+            daemon=True,
+        ).start()
         self._loop()
+
+    def _on_wake_word(self, target: str, remainder: str):
+        if target not in self.mascots or self.active_target is not None:
+            return
+        m = self.mascots[target]
+        rem_low = (remainder or "").strip().lower()
+        # If user spoke a direct taskbar command or approval right after the name (e.g. "Гравити, отойди правее")
+        if rem_low:
+            act = parse_mascot_action(remainder)
+            if act is not None:
+                reply = self._perform_mascot_action(target, act)
+                m.bubble.show(f"✓ {reply}", int(m.x), m.y, border_color=m.color, auto_hide_ms=2200)
+                return
+            perm = parse_permission_intent(remainder)
+            if perm is not None:
+                ok, msg = click_permission_button(target, perm)
+                m.bubble.show(f"🔐 {msg}", int(m.x), m.y, border_color="#22c55e" if ok else "#f59e0b", auto_hide_ms=2400)
+                return
+            if any(w in rem_low for w in ("звонок", "позвони", "созвон", "call")):
+                self.trigger_voice(target, mode_override="call")
+                return
+        # Otherwise trigger the mascot's configured mode (default: instant call!)
+        self.trigger_voice(target)
 
     def _zone_bounds(self, zone: str) -> tuple[int, int, int]:
         sw = self.root.winfo_screenwidth()
@@ -576,6 +611,18 @@ class DeskMatesApp:
             label="Остановить ходьбу" if is_walk else "Включить ходьбу",
             command=self._toggle_walking,
         )
+        is_wake = self.cfg.get("wake_word", True)
+        has_voiceprint = speaker_id.load_owner_profile() is not None
+        self.menu.add_command(
+            label="🎤 Вызов по имени («Гравити» / «Клод»): Вкл ✓" if is_wake else "🎤 Вызов по имени («Гравити» / «Клод»): Выкл",
+            command=self._toggle_wake_word,
+        )
+        self.menu.add_command(
+            label="🛡 Калибровка моего голоса (активно ✓ — обновить)" if has_voiceprint else "🛡 Калибровка моего голоса (только я, 3 фразы)",
+            command=self._open_voice_calibration,
+        )
+        if has_voiceprint:
+            self.menu.add_command(label="🗑 Сбросить голосовой профиль", command=self._reset_voiceprint)
         self.menu.add_separator()
         self.menu.add_command(
             label=f"Режим клика: {'📞 Звонок (10с / Стоп) ✓' if v_mode == 'call' else '📞 Звонок (10с / Стоп)'}",
@@ -630,6 +677,133 @@ class DeskMatesApp:
     def _toggle_snowballs(self):
         self.cfg["snowballs"] = not self.cfg.get("snowballs", True)
         save_config(self.cfg)
+
+    def _toggle_wake_word(self):
+        self.cfg["wake_word"] = not self.cfg.get("wake_word", True)
+        save_config(self.cfg)
+
+    def _reset_voiceprint(self):
+        speaker_id.clear_owner_profile()
+        m = self.mascots.get("antigravity")
+        if m:
+            m.bubble.show("Голосовой профиль сброшен", int(m.x), m.y, border_color="#64748b", auto_hide_ms=2200)
+
+    def _open_voice_calibration(self):
+        """Interactive 3-phrase owner voiceprint calibration dialog."""
+        phrases = [
+            "«Гравити, привет, это мой голос»",
+            "«Клод, слушай только меня»",
+            "«Гравити, Клод, начинаем работу»",
+        ]
+        win = tk.Toplevel(self.root)
+        win.title("DeskMates — Калибровка голоса владельца")
+        win.attributes("-topmost", True)
+        win.configure(bg="#141824")
+        win.geometry("420x230+740+380")
+        win.resizable(False, False)
+
+        tk.Label(
+            win,
+            text="🛡 Калибровка твоего голоса",
+            bg="#141824",
+            fg="#f8fafc",
+            font=("Segoe UI", 13, "bold"),
+        ).pack(pady=(14, 4))
+
+        step_lbl = tk.Label(
+            win,
+            text="Нажми «Записать» и произнеси 3 фразы —\nмаскоты будут откликаться ТОЛЬКО на твой голос.",
+            bg="#141824",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+            justify="center",
+        )
+        step_lbl.pack(pady=(0, 8))
+
+        phrase_lbl = tk.Label(
+            win,
+            text=f"Фраза 1/3: {phrases[0]}",
+            bg="#1e2538",
+            fg="#93c5fd",
+            font=("Segoe UI", 11, "bold"),
+            padx=12,
+            pady=8,
+        )
+        phrase_lbl.pack(fill="x", padx=20, pady=6)
+
+        status_lbl = tk.Label(win, text="", bg="#141824", fg="#86efac", font=("Segoe UI", 9))
+        status_lbl.pack(pady=(4, 4))
+
+        samples = []
+        state = {"idx": 0, "busy": False}
+
+        def record_step():
+            if state["busy"]:
+                return
+            state["busy"] = True
+            self.active_target = "__calibrating__"
+            btn.configure(state="disabled", text="🎙 Говори (3 сек)...")
+            status_lbl.configure(text="Запись...", fg="#fbbf24")
+
+            def worker():
+                try:
+                    import sounddevice as sd
+                    import numpy as np
+                    rec = sd.rec(int(3.2 * 16000), samplerate=16000, channels=1, dtype="float32")
+                    sd.wait()
+                    audio = rec[:, 0].copy()
+                    emb = speaker_id.extract_voice_embedding(audio)
+                    if emb is None:
+                        raise ValueError("Слишком тихо — попробуй сказать чуть громче")
+                    samples.append(audio)
+                    state["idx"] += 1
+
+                    def on_ok():
+                        state["busy"] = False
+                        self.active_target = None
+                        if state["idx"] < len(phrases):
+                            phrase_lbl.configure(text=f"Фраза {state['idx']+1}/3: {phrases[state['idx']]}")
+                            btn.configure(state="normal", text="🎙 Записать следующую фразу")
+                            status_lbl.configure(text=f"✓ Фраза {state['idx']}/3 записана!", fg="#86efac")
+                        else:
+                            prof = speaker_id.save_owner_profile(samples)
+                            status_lbl.configure(
+                                text=f"✓ Готово! Профиль сохранён (порог {prof['threshold']})",
+                                fg="#22c55e",
+                            )
+                            btn.configure(state="normal", text="Готово — закрыть", command=win.destroy)
+
+                    win.after(0, on_ok)
+                except Exception as exc:
+                    def on_err():
+                        state["busy"] = False
+                        self.active_target = None
+                        btn.configure(state="normal", text="🎙 Повторить запись")
+                        status_lbl.configure(text=f"✗ {exc}", fg="#f87171")
+                    win.after(0, on_err)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btn = tk.Button(
+            win,
+            text="🎙 Записать фразу 1/3",
+            command=record_step,
+            bg="#3b82f6",
+            fg="#ffffff",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        )
+        btn.pack(pady=(6, 10))
+
+        def on_close():
+            if self.active_target == "__calibrating__":
+                self.active_target = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
 
     def _set_claude_mode(self, mode: str):
         self.cfg["claude_mode"] = mode

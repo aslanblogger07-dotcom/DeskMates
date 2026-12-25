@@ -39,7 +39,8 @@ Both mascots work **directly with your own local subscriptions & desktop apps** 
 
 | Feature | Description |
 | :--- | :--- |
-| **Instant Live Voice Calls** | Press **`Right Ctrl + Shift + . (Ю)`** (Antigravity) or **`Right Ctrl + Shift + / (?)`** (Claude) — or left-click a mascot — to start a native voice call immediately. Auto-hangs up after **10 seconds of silence** or when you clearly say **«Стоп» / «Stop»**. |
+| **Background Voice Calls** | Press **`Right Ctrl + Shift + . (Ю)`** (Antigravity) or **`Right Ctrl + Shift + / (?)`** (Claude) — or say **«Гравити»** / **«Клод»** — to start a native voice call **without stealing your screen**. Auto-hangs up after **10 seconds of silence** or when you say **«Стоп» / «Stop»**. |
+| **Owner Voiceprint Lock** | Built-in pure-NumPy speaker verification (`app/speaker_id.py`) with 3-phrase calibration in right-click menu — mascots wake up **only on your voice** and ignore strangers or videos. |
 | **Local Whisper Dictation** | Press **`Right Ctrl + . (Ю)`** or **`Right Ctrl + / (?)`** to dictate with offline **`faster-whisper` (`large-v3-turbo` on CUDA / CPU)** in RU / KZ / EN. |
 | **Hands-Free Approvals** | Mascots watch their AI windows passively, showing comic thought bubbles (`💭 Думаю...`, `🔐 Прошу разрешение`). Just say **«Разрешаю» / «Allow»** (or **«Запрещаю» / «Deny»**) — DeskMates clicks the permission button automatically via Windows UI Automation. |
 | **Live Taskbar Voice Commands** | Tell a mascot *«отойди правее»*, *«подвинься левее»*, *«отойди в сторону»*, *«замри»*, *«гуляй»*, *«прыгни»*, *«кинь снежок»*, *«новый год»*, *«обычный стиль»* — it obeys immediately on the taskbar without spending AI tokens. |
