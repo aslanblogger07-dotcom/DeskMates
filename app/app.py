@@ -22,7 +22,9 @@ from PIL import Image, ImageTk
 
 from sprites import SIZE, render_mascot, render_snowball
 from voice import VoiceEngine
+from tts import MascotSpeaker
 import speaker_id
+import team
 from router import (
     save_antigravity_env_if_present,
     send_to_antigravity,
@@ -59,8 +61,9 @@ def load_config() -> dict:
         "theme": "newyear",       # 'normal' or 'newyear'
         "walking": True,
         "snowballs": True,
-        "wake_word": True,        # Hands-free wake by name: 'Гравити' / 'Клод'
-        "voice_mode": "call",     # 'call' (instant live voice call) or 'dictate' (Whisper)
+        "wake_word": True,        # Hands-free wake: 'Гравити' / 'Клод' / 'Маскоты'
+        "voice_alerts": True,     # Speak alerts out loud instead of popping noisy text
+        "voice_mode": "call",     # 'call' (background live voice call) or 'dictate' (Whisper)
         "claude_mode": "cli",     # 'cli' (dedicated folder session) or 'desktop'
         "claude_new_chat": False,
         "language": "ru",         # 'ru' or 'auto'
@@ -230,6 +233,114 @@ class ThoughtBubble:
             pass
 
 
+class ResultPopup:
+    """Compact sleek result card styled like the native Antigravity or Claude Desktop app.
+    Dismissible by saying 'Всё' / 'Стоп' or clicking the × button.
+    """
+
+    THEMES = {
+        "claude": {
+            "bg": "#1e1b18",
+            "card_bg": "#26221e",
+            "accent": "#d97757",
+            "fg": "#f3ece4",
+            "muted": "#a89f94",
+            "badge": "✳ Claude",
+            "font_title": ("Georgia", 11, "bold"),
+            "font_body": ("Segoe UI", 9),
+        },
+        "antigravity": {
+            "bg": "#0e121b",
+            "card_bg": "#151b29",
+            "accent": "#4285f4",
+            "fg": "#eef2ff",
+            "muted": "#94a3b8",
+            "badge": "✦ Antigravity",
+            "font_title": ("Segoe UI", 11, "bold"),
+            "font_body": ("Segoe UI", 9),
+        },
+    }
+
+    def __init__(self, root: tk.Tk, kind: str, title: str, body: str, on_close):
+        self.root = root
+        self.on_close = on_close
+        st = self.THEMES.get(kind, self.THEMES["antigravity"])
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=st["accent"])
+
+        sw = root.winfo_screenwidth()
+        sh = root.winfo_screenheight()
+        pw, ph = 370, 235
+        px = 20 if kind == "antigravity" else max(20, sw - pw - 20)
+        py = max(20, get_taskbar_y(sh) - ph - 14)
+        self.win.geometry(f"{pw}x{ph}+{px}+{py}")
+
+        inner = tk.Frame(self.win, bg=st["bg"])
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # Top colored signature bar
+        tk.Frame(inner, bg=st["accent"], height=3).pack(fill="x")
+
+        # Header
+        hdr = tk.Frame(inner, bg=st["bg"])
+        hdr.pack(fill="x", padx=12, pady=(8, 4))
+        tk.Label(hdr, text=st["badge"], bg=st["bg"], fg=st["accent"], font=st["font_title"]).pack(side="left")
+        tk.Label(hdr, text=f"  {title.replace(kind.title(), '').strip(' —-')}", bg=st["bg"], fg=st["muted"], font=("Segoe UI", 9)).pack(side="left")
+        tk.Button(
+            hdr,
+            text="✕",
+            command=self.close,
+            bg=st["bg"],
+            fg=st["muted"],
+            activebackground=st["card_bg"],
+            activeforeground=st["fg"],
+            bd=0,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+        # Scrollable response body
+        body_wrap = tk.Frame(inner, bg=st["card_bg"])
+        body_wrap.pack(fill="both", expand=True, padx=10, pady=(2, 6))
+        txt = tk.Text(
+            body_wrap,
+            wrap="word",
+            bg=st["card_bg"],
+            fg=st["fg"],
+            font=st["font_body"],
+            bd=0,
+            padx=8,
+            pady=6,
+            highlightthickness=0,
+            insertbackground=st["fg"],
+        )
+        txt.insert("1.0", body.strip()[:3000])
+        txt.configure(state="disabled")
+        txt.pack(fill="both", expand=True)
+
+        # Footer hint
+        tk.Label(
+            inner,
+            text="Скажи «Всё» или «Стоп», чтобы закрыть",
+            bg=st["bg"],
+            fg=st["muted"],
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=12, pady=(0, 7))
+
+        apply_overlay_flags(self.win)
+
+    def close(self):
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        if self.on_close:
+            self.on_close(self)
+
+
 class SnowballProjectile:
     """Parabolic pixel snowball thrown from one mascot to another."""
 
@@ -377,6 +488,11 @@ class MascotWindow:
         if self.voice_busy:
             return
         p_kind, p_detail = self.passive_state
+        # When voice alerts are enabled, call the user by voice instead of popping noisy text!
+        if self.app.cfg.get("voice_alerts", True):
+            if not self.bubble._hide_after:
+                self.bubble.hide()
+            return
         hotkey = self.spec.get("hotkey_label", "Клик")
         if p_kind == "permission":
             msg = f"🔐 Прошу разрешение ({p_detail})\n{hotkey} → скажи «Разрешаю»"
@@ -447,7 +563,10 @@ class DeskMatesApp:
         self.root.withdraw()
 
         self.voice = VoiceEngine(language=self.cfg.get("language", "ru"))
+        self.speaker = MascotSpeaker()
+        self._last_announced_perm: dict[str, str] = {}
         self.mascots: dict[str, MascotWindow] = {}
+        self.result_popups: list[ResultPopup] = []
         self._sync_registry(force=True)
 
         self.menu = tk.Menu(self.root, tearoff=0)
@@ -464,19 +583,66 @@ class DeskMatesApp:
             args=(
                 self._stop_poller,
                 lambda: bool(self.cfg.get("wake_word", True)),
-                lambda: self.active_target is not None or self.voice.is_recording,
+                lambda: self.active_target is not None or self.voice.is_recording or self.speaker.is_speaking,
                 lambda tgt, rem: self.root.after(0, lambda: self._on_wake_word(tgt, rem)),
+                lambda: len(self.result_popups) > 0,
+                lambda: self.root.after(0, self.dismiss_all_popups),
             ),
             daemon=True,
         ).start()
         self._loop()
 
+    def show_result_popup(self, kind: str, title: str, body: str):
+        if self.cfg.get("voice_alerts", True):
+            who = "Гравити" if kind == "antigravity" else "Клод"
+            first_line = (body or "").strip().splitlines()[0] if body else "Готово."
+            self.speaker.speak(kind, f"{who} завершил задачу. {first_line[:160]}")
+
+        def _open():
+            for p in list(self.result_popups):
+                if getattr(p, "_kind", None) == kind:
+                    p.close()
+
+            def _on_closed(popup):
+                if popup in self.result_popups:
+                    self.result_popups.remove(popup)
+
+            card = ResultPopup(self.root, kind, title, body, on_close=_on_closed)
+            card._kind = kind
+            self.result_popups.append(card)
+
+        self.root.after(0, _open)
+
+    def dismiss_all_popups(self):
+        for p in list(self.result_popups):
+            p.close()
+        self.result_popups.clear()
+
     def _on_wake_word(self, target: str, remainder: str):
-        if target not in self.mascots or self.active_target is not None:
+        if self.active_target is not None:
+            return
+
+        # Unified wake word: "Маскоты" -> assign task to BOTH Antigravity & Claude!
+        if target == "both":
+            rem_clean = (remainder or "").strip()
+            if rem_clean:
+                act = parse_mascot_action(rem_clean)
+                if act is not None:
+                    for mid in ("antigravity", "claude"):
+                        if mid in self.mascots:
+                            reply = self._perform_mascot_action(mid, act)
+                            m = self.mascots[mid]
+                            m.bubble.show(f"✓ {reply}", int(m.x), m.y, border_color=m.color, auto_hide_ms=2200)
+                    return
+                self._dispatch_to_both(rem_clean)
+                return
+            self.trigger_both_voice()
+            return
+
+        if target not in self.mascots:
             return
         m = self.mascots[target]
         rem_low = (remainder or "").strip().lower()
-        # If user spoke a direct taskbar command or approval right after the name (e.g. "Гравити, отойди правее")
         if rem_low:
             act = parse_mascot_action(remainder)
             if act is not None:
@@ -491,8 +657,112 @@ class DeskMatesApp:
             if any(w in rem_low for w in ("звонок", "позвони", "созвон", "call")):
                 self.trigger_voice(target, mode_override="call")
                 return
-        # Otherwise trigger the mascot's configured mode (default: instant call!)
+            # Direct spoken task right after name (e.g. "Клод, напиши функцию...") -> background run + styled popup!
+            if len(rem_low.split()) >= 2:
+                self._dispatch_single_bg(target, remainder)
+                return
         self.trigger_voice(target)
+
+    def _dispatch_single_bg(self, target: str, text: str):
+        m = self.mascots.get(target)
+        if m:
+            m.bubble.show(f"💭 {m.name}: выполняю...", int(m.x), m.y, border_color=m.color, auto_hide_ms=3000)
+        if target == "antigravity":
+            threading.Thread(
+                target=lambda: send_to_antigravity(text, on_result=lambda t, b: self.show_result_popup("antigravity", t, b)),
+                daemon=True,
+            ).start()
+        elif target == "claude":
+            threading.Thread(
+                target=lambda: send_to_claude(
+                    text,
+                    mode=self.cfg.get("claude_mode", "cli"),
+                    on_result=lambda t, b: self.show_result_popup("claude", t, b),
+                ),
+                daemon=True,
+            ).start()
+
+    def _dispatch_to_both(self, text: str):
+        """Autonomous team mode ('Маскоты'): connect Antigravity & Claude via team_board.json,
+        auto-select models, split roles, execute in parallel, and report by voice + cards.
+        """
+        models = team.select_models_for_task(text)
+        team.init_team_board(text, models)
+        ag_brief, cl_brief = team.split_task_roles(text)
+
+        if self.cfg.get("voice_alerts", True):
+            self.speaker.speak(
+                "antigravity",
+                "Принято! Мы с Клодом разделили задачу, выбрали модели и начинаем автономную работу.",
+            )
+
+        def on_ag_done(title, body):
+            team.update_team_member("antigravity", "done", body)
+            self.show_result_popup("antigravity", title, body)
+
+        def on_cl_done(title, body):
+            team.update_team_member("claude", "done", body)
+            self.show_result_popup("claude", title, body)
+
+        threading.Thread(
+            target=lambda: send_to_antigravity(ag_brief, on_result=on_ag_done, model=models["antigravity_model"]),
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=lambda: send_to_claude(
+                cl_brief,
+                mode=self.cfg.get("claude_mode", "cli"),
+                on_result=on_cl_done,
+                model=models["claude_model"],
+            ),
+            daemon=True,
+        ).start()
+
+    def trigger_both_voice(self):
+        """Listen once and send the spoken task in parallel to BOTH Antigravity & Claude."""
+        if self.active_target is not None:
+            if self.voice.is_recording:
+                self.voice.stop()
+            return
+        self.active_target = "both"
+        for mid in ("antigravity", "claude"):
+            if mid in self.mascots:
+                m = self.mascots[mid]
+                m.voice_busy = True
+                m.state = "listen"
+                m.redraw()
+                m.bubble.show("🎙 Маскоты: слушаем обоих...", int(m.x), m.y, border_color="#a855f7")
+
+        def worker():
+            try:
+                audio = self.voice.record_until_silence()
+                if audio is None:
+                    self._finish_both("Тишина — отменено", "#64748b")
+                    return
+                text = self.voice.transcribe(audio)
+                from voice import is_stop_command
+                if not text or is_stop_command(text):
+                    self._finish_both("⏹ Отменено", "#64748b")
+                    return
+                self._finish_both(f"✓ Задача обоим: {text[:28]}...", "#22c55e")
+                self._dispatch_to_both(text)
+            except Exception as exc:
+                self._finish_both(f"Ошибка: {str(exc)[:30]}", "#ef4444")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_both(self, msg: str, color: str):
+        def done():
+            for mid in ("antigravity", "claude"):
+                if mid in self.mascots:
+                    m = self.mascots[mid]
+                    m.state = "walk"
+                    m.voice_busy = False
+                    m.redraw()
+                    m.bubble.show(msg, int(m.x), m.y, border_color=color, auto_hide_ms=2500)
+            self.active_target = None
+
+        self.root.after(0, done)
 
     def _zone_bounds(self, zone: str) -> tuple[int, int, int]:
         sw = self.root.winfo_screenwidth()
@@ -586,7 +856,17 @@ class DeskMatesApp:
                     break
                 if self.active_target == kind or kind not in self.mascots:
                     continue
-                self.mascots[kind].passive_state = poll_app_state(kind)
+                st = poll_app_state(kind)
+                self.mascots[kind].passive_state = st
+                # Speak permission request once instead of popping noisy text!
+                if st[0] == "permission":
+                    sig = f"{kind}:{st[1]}"
+                    if self._last_announced_perm.get(kind) != sig and self.cfg.get("voice_alerts", True):
+                        self._last_announced_perm[kind] = sig
+                        who = "Гравити" if kind == "antigravity" else "Клод"
+                        self.speaker.speak(kind, f"{who} просит разрешение. Скажи разрешаю или запрещаю.")
+                else:
+                    self._last_announced_perm.pop(kind, None)
             self._stop_poller.wait(2.8)
 
     def _build_menu(self):
@@ -613,8 +893,13 @@ class DeskMatesApp:
         )
         is_wake = self.cfg.get("wake_word", True)
         has_voiceprint = speaker_id.load_owner_profile() is not None
+        is_alerts = self.cfg.get("voice_alerts", True)
         self.menu.add_command(
-            label="🎤 Вызов по имени («Гравити» / «Клод»): Вкл ✓" if is_wake else "🎤 Вызов по имени («Гравити» / «Клод»): Выкл",
+            label="🔊 Зовут голосом (без лишнего текста): Вкл ✓" if is_alerts else "🔊 Зовут голосом (без лишнего текста): Выкл",
+            command=self._toggle_voice_alerts,
+        )
+        self.menu.add_command(
+            label="🎤 По имени («Гравити» / «Клод» / «Маскоты»): Вкл ✓" if is_wake else "🎤 По имени («Гравити» / «Клод» / «Маскоты»): Выкл",
             command=self._toggle_wake_word,
         )
         self.menu.add_command(
@@ -680,6 +965,10 @@ class DeskMatesApp:
 
     def _toggle_wake_word(self):
         self.cfg["wake_word"] = not self.cfg.get("wake_word", True)
+        save_config(self.cfg)
+
+    def _toggle_voice_alerts(self):
+        self.cfg["voice_alerts"] = not self.cfg.get("voice_alerts", True)
         save_config(self.cfg)
 
     def _reset_voiceprint(self):
@@ -991,15 +1280,22 @@ class DeskMatesApp:
                 self.root.after(0, lambda: self._set_sending(target, f"→ {label}: {preview}", accent))
 
                 if target == "antigravity":
-                    ok, msg = send_to_antigravity(text)
+                    ok, msg = send_to_antigravity(
+                        text,
+                        on_result=lambda t, b: self.show_result_popup("antigravity", t, b),
+                    )
                 elif target == "claude":
                     ok, msg = send_to_claude(
                         text,
                         mode=self.cfg.get("claude_mode", "cli"),
                         new_chat=self.cfg.get("claude_new_chat", False),
+                        on_result=lambda t, b: self.show_result_popup("claude", t, b),
                     )
                 else:
-                    ok, msg = send_to_antigravity(f"[{label}] {text}")
+                    ok, msg = send_to_antigravity(
+                        f"[{label}] {text}",
+                        on_result=lambda t, b: self.show_result_popup("antigravity", t, b),
+                    )
                 self._finish(target, f"✓ {msg}" if ok else f"✗ {msg}", "#22c55e" if ok else "#ef4444", 2600)
             except Exception as exc:
                 self._finish(target, f"Ошибка: {str(exc)[:40]}", "#ef4444", 3000)

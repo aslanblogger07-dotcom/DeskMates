@@ -6,4 +6,5 @@ app/sessions.json
 app/commands.jsonl
 app/owner_voice.json
 shared_memory/history.jsonl
+shared_memory/team_board.json
 *.log

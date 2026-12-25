@@ -86,6 +86,18 @@ TOOLS = [
             "required": ["author", "note"],
         },
     },
+    {
+        "name": "team_handoff",
+        "description": "Post a coordination message between Antigravity and Claude on shared_memory/team_board.json during autonomous team tasks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sender": {"type": "string", "description": "Sender mascot ('antigravity' or 'claude')"},
+                "message": {"type": "string", "description": "Coordination note, task split, or handoff status"},
+            },
+            "required": ["sender", "message"],
+        },
+    },
 ]
 
 
@@ -177,6 +189,13 @@ def _handle_tool(name: str, args: dict) -> str:
         with MEMORY_MD.open("a", encoding="utf-8") as f:
             f.write(line)
         return json.dumps({"ok": True, "appended": line.strip()}, ensure_ascii=False)
+
+    if name == "team_handoff":
+        import team
+        sender = str(args.get("sender", "ai"))
+        message = str(args.get("message", ""))
+        team.post_team_message(sender, message)
+        return json.dumps({"ok": True, "board": str(team.BOARD_PATH)}, ensure_ascii=False)
 
     return json.dumps({"ok": False, "error": f"Unknown tool: {name}"})
 

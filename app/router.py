@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import subprocess
+import threading
 import time
 import urllib.request
 from ctypes import wintypes
@@ -191,8 +192,10 @@ def _wrap_with_memory_hint(target: str, text: str) -> str:
     )
 
 
-def send_to_antigravity(text: str) -> tuple[bool, str]:
-    """Route voice command to Antigravity's dedicated session (or create a new one on request)."""
+def send_to_antigravity(text: str, on_result=None, model: str | None = None) -> tuple[bool, str]:
+    """Run Antigravity task silently in the background (no big window switch!) and
+    deliver the final result summary to `on_result(title, body)` for the sleek popup card.
+    """
     _ensure_dirs()
     sessions = _load_sessions()
     need_new = wants_new_session(text) or not sessions.get("antigravity_id")
@@ -200,14 +203,17 @@ def send_to_antigravity(text: str) -> tuple[bool, str]:
     log_shared_memory("antigravity", text)
 
     addr, csrf = _load_antigravity_env()
-    if need_new and addr and csrf:
+    if addr and csrf:
         try:
             url = f"http://{addr}/product.v1.ConversationService/CreateConversation"
-            payload = json.dumps({
-                "title": "Маскот Antigravity",
+            body_obj = {
+                "title": text[:60] if need_new else "Маскот Antigravity",
                 "tags": ["mascot-antigravity"],
                 "prompt": [{"text": wrapped}],
-            }).encode("utf-8")
+            }
+            if model:
+                body_obj["model"] = model
+            payload = json.dumps(body_obj).encode("utf-8")
             req = urllib.request.Request(
                 url,
                 data=payload,
@@ -218,31 +224,89 @@ def send_to_antigravity(text: str) -> tuple[bool, str]:
                     "x-antigravity-csrf-token": csrf,
                 },
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=6) as resp:
                 if 200 <= resp.status < 300:
                     data = json.loads(resp.read().decode("utf-8"))
                     cid = data.get("conversation", {}).get("id", "")
                     if cid:
                         sessions["antigravity_id"] = cid
                         _save_sessions(sessions)
-                    return True, "Новая сессия Antigravity создана"
+                        if on_result:
+                            threading.Thread(
+                                target=_watch_antigravity_result,
+                                args=(addr, csrf, cid, text, on_result),
+                                daemon=True,
+                            ).start()
+                    return True, "Antigravity работает в фоне"
         except Exception:
             pass
 
-    # Send into the dedicated active Antigravity window session
+    # Fallback only if local ConversationService isn't reachable
+    prev_hwnd = u32.GetForegroundWindow()
     hwnd = _find_window(lambda t: "Antigravity" in t or t.endswith("Antigravity"))
     if hwnd and _bring_to_front(hwnd):
         if need_new:
             _send_key_combo(VK_CONTROL, VK_N)
             time.sleep(0.35)
         _paste_and_enter(wrapped)
-        return True, "Новая сессия Antigravity" if need_new else "Отправлено в Antigravity"
+        if prev_hwnd and prev_hwnd != hwnd:
+            time.sleep(0.1)
+            _bring_to_front(prev_hwnd)
+        return True, "Отправлено в Antigravity"
 
     return False, "Не найдено окно или сервер Antigravity"
 
 
-def send_to_claude(text: str, mode: str = "cli", new_chat: bool = False) -> tuple[bool, str]:
-    """Route voice command to Claude's dedicated folder (./Claude) & single session."""
+def _watch_antigravity_result(addr: str, csrf: str, cid: str, prompt_text: str, on_result):
+    """Poll GetConversation silently until Antigravity finishes, then read its final response."""
+    import threading as _th
+    time.sleep(2.5)
+    summary = ""
+    for _ in range(90):  # up to ~3 minutes
+        try:
+            url = f"http://{addr}/product.v1.ConversationService/GetConversation"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"conversationId": cid}).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                d = json.loads(resp.read().decode("utf-8"))
+                st = d.get("state") or d.get("conversation", {}).get("state") or {}
+                summary = st.get("summary") or summary
+                if st.get("runState") == "RUN_STATE_IDLE":
+                    break
+        except Exception:
+            break
+        time.sleep(2.0)
+
+    # Try reading latest assistant reply from local Antigravity transcript
+    reply = ""
+    transcript = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if transcript.exists():
+        try:
+            for line in reversed(transcript.read_text(encoding="utf-8", errors="ignore").splitlines()):
+                obj = json.loads(line)
+                if obj.get("type") == "PLANNER_RESPONSE" and obj.get("content"):
+                    reply = str(obj["content"]).strip()
+                    break
+        except Exception:
+            pass
+
+    body = reply or summary or f"Задача «{prompt_text[:60]}» выполнена."
+    log_shared_memory("antigravity", f"[Итог] {body[:220]}", status="done")
+    on_result("Antigravity — Готово", body)
+
+
+def send_to_claude(text: str, mode: str = "cli", new_chat: bool = False, on_result=None, model: str | None = None) -> tuple[bool, str]:
+    """Run Claude completely in the background (zero big window popup!) inside ./Claude
+    and show its finished response in the sleek Claude-styled popup card.
+    """
     _ensure_dirs()
     sessions = _load_sessions()
     need_new = new_chat or wants_new_session(text)
@@ -256,21 +320,40 @@ def send_to_claude(text: str, mode: str = "cli", new_chat: bool = False) -> tupl
         args = [cmd]
         if use_continue:
             args.append("-c")
+        if model:
+            args.extend(["--model", model])
         args.extend(["-p", wrapped])
         try:
-            # Run directly inside ./Claude so CLAUDE.md + single folder session are used
-            subprocess.Popen(
-                args,
-                cwd=str(CLAUDE_DIR),
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
             sessions["claude_started"] = True
             _save_sessions(sessions)
-            return True, "Новая сессия Claude" if need_new else "Отправлено в сессию Claude"
+
+            def _run_bg():
+                try:
+                    proc = subprocess.run(
+                        args,
+                        cwd=str(CLAUDE_DIR),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=240,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    out = (proc.stdout or "").strip() or (proc.stderr or "").strip() or "Готово (пустой ответ)."
+                    log_shared_memory("claude", f"[Итог] {out[:220]}", status="done")
+                    if on_result:
+                        on_result("Claude — Готово", out)
+                except Exception as exc:
+                    if on_result:
+                        on_result("Claude — Ошибка", str(exc))
+
+            threading.Thread(target=_run_bg, daemon=True).start()
+            return True, "Claude работает в фоне"
         except Exception as e:
             return False, f"Ошибка Claude Code: {str(e)[:35]}"
 
-    # Claude Desktop mode
+    # Claude Desktop fallback — paste & immediately restore user's previous window
+    prev_hwnd = u32.GetForegroundWindow()
     hwnd = _find_window(lambda t: t == "Claude" or t.endswith("— Claude") or t.endswith("- Claude"))
     if not hwnd:
         try:
@@ -291,6 +374,9 @@ def send_to_claude(text: str, mode: str = "cli", new_chat: bool = False) -> tupl
         _send_key_combo(VK_CONTROL, VK_N)
         time.sleep(0.3)
     _paste_and_enter(wrapped)
+    if prev_hwnd and prev_hwnd != hwnd:
+        time.sleep(0.1)
+        _bring_to_front(prev_hwnd)
     return True, "Новая сессия Claude" if need_new else "Отправлено в Claude"
 
 

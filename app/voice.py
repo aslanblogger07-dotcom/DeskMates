@@ -28,10 +28,31 @@ _STOP_CMD_RE = re.compile(
     r"^(стоп|stop|стопэ|стой|закончить|завершить|заверши|выключись|хватит|отбой)$",
     re.I,
 )
+_DISMISS_CMD_RE = re.compile(
+    r"^(вс[её]|стоп|stop|закрой|закрыть|убери|понял|хватит|ок|окей|готово|close|done)$",
+    re.I,
+)
+
+
+def is_dismiss_command(text: str) -> bool:
+    """True when user says 'всё', 'стоп', 'закрой' to dismiss a result popup card."""
+    cleaned = re.sub(r"[^\w\s]+", " ", (text or "").strip().lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return False
+    words = cleaned.split()
+    if len(words) > 2:
+        return False
+    return bool(_DISMISS_CMD_RE.match(cleaned) or any(_DISMISS_CMD_RE.match(w) for w in words))
 
 # Clear, high-precision wake-word patterns:
+#   Both        -> "Маскоты" (parallel task to BOTH Antigravity & Claude)
 #   Antigravity -> "Гравити" (also catches "грави", "gravity", "антигравити")
 #   Claude      -> "Клод"    (also catches "клауд", "claude", "clawd", "клодик")
+_WAKE_BOTH_RE = re.compile(
+    r"\b(маскоты|маскот[ыа]?|москоты|маскотов|mascots|deskmates)\b",
+    re.I,
+)
 _WAKE_ANTIGRAVITY_RE = re.compile(
     r"\b(гравити|грави|гравитац\w*|антигравити|gravity|gravi|antigravity)\b",
     re.I,
@@ -43,9 +64,13 @@ _WAKE_CLAUDE_RE = re.compile(
 
 
 def parse_wake_word(text: str) -> tuple[str | None, str]:
-    """Detect wake word ('Гравити' -> antigravity, 'Клод' -> claude) and return (target, remainder)."""
+    """Detect wake word ('Маскоты' -> both, 'Гравити' -> antigravity, 'Клод' -> claude)."""
     if not text:
         return None, ""
+    m_both = _WAKE_BOTH_RE.search(text)
+    if m_both:
+        rem = text[m_both.end():].strip(" ,.!?—:-")
+        return "both", rem
     m_ag = _WAKE_ANTIGRAVITY_RE.search(text)
     m_cl = _WAKE_CLAUDE_RE.search(text)
     if not m_ag and not m_cl:
@@ -167,9 +192,9 @@ class VoiceEngine:
         )
         return " ".join(s.text.strip() for s in segs if s.text.strip()).strip()
 
-    def run_wake_word_loop(self, stop_event: threading.Event, is_enabled, is_busy, on_wake):
+    def run_wake_word_loop(self, stop_event: threading.Event, is_enabled, is_busy, on_wake, has_open_popup=None, on_dismiss=None):
         """Low-overhead passive wake-word listener for 'Гравити' and 'Клод'.
-        Automatically yields the microphone whenever a call or dictation is active.
+        Also listens for 'всё' / 'стоп' to close open result popups hands-free.
         """
         import time as _time
         while not stop_event.is_set():
@@ -210,11 +235,16 @@ class VoiceEngine:
                         except Exception:
                             phrase_np = mono
                             txt = ""
+                        # Close open result popup on 'всё' / 'стоп' / 'закрой'
+                        if has_open_popup and on_dismiss and has_open_popup() and is_dismiss_command(txt):
+                            buf, quiet = [], 0
+                            on_dismiss()
+                            _time.sleep(0.4)
+                            continue
                         target, remainder = parse_wake_word(txt)
                         if done or target:
                             buf, quiet = [], 0
                         if target:
-                            # Verify owner voiceprint if calibrated (ignores strangers & videos)
                             try:
                                 import speaker_id
                                 is_owner, score = speaker_id.verify_owner(phrase_np)

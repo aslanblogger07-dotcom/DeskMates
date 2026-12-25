@@ -67,7 +67,17 @@ class TestRouterParsing(unittest.TestCase):
 
         self.assertEqual(voice.parse_wake_word("Гравити, открой хром"), ("antigravity", "открой хром"))
         self.assertEqual(voice.parse_wake_word("Эй Клод позвони"), ("claude", "позвони"))
+        self.assertEqual(voice.parse_wake_word("Маскоты сделайте сайт"), ("both", "сделайте сайт"))
         self.assertEqual(voice.parse_wake_word("просто текст"), (None, ""))
+        self.assertTrue(voice.is_dismiss_command("Всё"))
+        self.assertTrue(voice.is_dismiss_command("Стоп!"))
+        self.assertFalse(voice.is_dismiss_command("покажи все файлы проекта"))
+
+        import team
+        import tts
+        self.assertEqual(team.select_models_for_task("сделай архитектуру сайта с нуля")["tier"], "pro")
+        self.assertEqual(team.select_models_for_task("который час")["tier"], "fast")
+        self.assertEqual(tts.clean_for_speech("**Готово!** https://example.com `code`"), "Готово! code")
 
         # Synthetic voiced signal should extract a stable embedding matching itself
         t = np.linspace(0, 1.5, 24000, dtype=np.float32)
