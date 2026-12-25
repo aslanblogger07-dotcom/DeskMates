@@ -1,0 +1,24 @@
+{
+  "mascots": [
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "renderer": "antigravity",
+      "zone": "left",
+      "color": "#3b82f6",
+      "hotkey_label": "RCtrl+.",
+      "home_dir": "Antigravity",
+      "builtin": true
+    },
+    {
+      "id": "claude",
+      "name": "Claude",
+      "renderer": "claude",
+      "zone": "right",
+      "color": "#f97316",
+      "hotkey_label": "RCtrl+/",
+      "home_dir": "Claude",
+      "builtin": true
+    }
+  ]
+}

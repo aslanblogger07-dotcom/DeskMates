@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+app/antigravity_env.json
+app/config.json
+app/sessions.json
+app/commands.jsonl
+shared_memory/history.jsonl
+*.log
